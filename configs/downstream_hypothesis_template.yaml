@@ -1,0 +1,12 @@
+module: hybrid
+config_path: runner_torch.yaml
+baseline_variant: no_op
+primary_metric: output_target_cosine_mean
+goal: maximize
+metadata:
+  task_name: replace_with_your_task_name
+cases:
+  - name: validation
+    inputs_path: path/to/exported_validation_inputs.json
+  - name: test
+    inputs_path: path/to/exported_test_inputs.json

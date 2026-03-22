@@ -1,0 +1,17 @@
+hidden_dim: 8
+num_memories: 9
+num_steps: 2
+beta: 8.0
+eta: 1.0
+lambda_base: 1.0
+tau: 0.25
+eps: 1.0e-8
+eps_dir: 1.0e-6
+gate_init: 0.5
+temperature: 0.35
+metrics_top_k: 1
+anchor_mode: sequence_mean
+use_entropy_reg: true
+entropy_reg_weight: 0.5
+use_load_balance_reg: true
+load_balance_reg_weight: 1.0

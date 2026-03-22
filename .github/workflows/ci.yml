@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: torch
+            python-version: "3.11"
+            extras: ".[torch,dev]"
+            build-dist: false
+          - name: jax
+            python-version: "3.11"
+            extras: ".[jax,dev]"
+            build-dist: false
+          - name: full
+            python-version: "3.12"
+            extras: ".[torch,jax,dev]"
+            build-dist: true
+
+    name: ${{ matrix.name }} / py${{ matrix.python-version }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: Install package and extras
+        run: python -m pip install -e "${{ matrix.extras }}"
+
+      - name: Run test suite
+        run: python -m pytest
+
+      - name: Build source and wheel distributions
+        if: matrix.build-dist
+        run: python -m build --no-isolation
+
+      - name: Upload distribution artifacts
+        if: matrix.build-dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-py${{ matrix.python-version }}
+          path: dist/*
+          if-no-files-found: error
