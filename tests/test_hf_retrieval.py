@@ -8,6 +8,10 @@ pytest.importorskip("torch")
 
 from grab_torch.hf_retrieval import (
     _candidate_pool_diagnostics,
+    _dense_score_matrix,
+    _dense_topk_search,
+    _extract_corpus_records,
+    _filter_qrels_to_available_corpus,
     _summarize_rankings,
     render_hf_retrieval_hypothesis_markdown,
     run_hf_retrieval_hypothesis,
@@ -71,6 +75,52 @@ def test_candidate_pool_diagnostics_capture_hits() -> None:
     assert diagnostics["candidate_pool_recall_mean"] == pytest.approx(1.0, abs=1e-6)
 
 
+def test_dense_topk_search_matches_full_dense_topk() -> None:
+    """Chunked dense top-k search should agree with the full dense matrix path."""
+
+    generator = torch.Generator().manual_seed(23)
+    queries = torch.randn(5, 7, generator=generator)
+    corpus = torch.randn(11, 7, generator=generator)
+
+    full_scores = _dense_score_matrix(queries, corpus, max_elements=10_000)
+    expected = torch.topk(full_scores, k=4, dim=-1)
+    actual_scores, actual_indices = _dense_topk_search(
+        queries,
+        corpus,
+        top_k=4,
+        max_elements=20,
+    )
+
+    assert torch.equal(actual_indices, expected.indices)
+    assert torch.allclose(actual_scores, expected.values, atol=1e-6, rtol=1e-6)
+
+
+def test_retrieval_loader_helpers_drop_empty_corpus_rows() -> None:
+    """Empty corpus rows should be dropped instead of crashing the benchmark loader."""
+
+    class _FakeDataset(list):
+        column_names = ["_id", "title", "text"]
+
+    corpus_records = _extract_corpus_records(
+        _FakeDataset(
+            [
+                {"_id": "d0", "title": "", "text": "alpha"},
+                {"_id": "d1", "title": "", "text": ""},
+            ]
+        ),
+        text_columns=("title", "text"),
+    )
+    qrels, queries = _filter_qrels_to_available_corpus(
+        {"q0": {"d0": 1.0}, "q1": {"d1": 1.0}},
+        {"q0": "alpha query", "q1": "missing query"},
+        corpus_ids=set(corpus_records),
+    )
+
+    assert corpus_records == {"d0": "alpha"}
+    assert qrels == {"q0": {"d0": 1.0}}
+    assert queries == {"q0": "alpha query"}
+
+
 def test_run_hf_retrieval_hypothesis_uses_loaded_records(monkeypatch: pytest.MonkeyPatch) -> None:
     """The HF retrieval runner should produce a structured reranking report on fake data."""
 
@@ -89,6 +139,7 @@ def test_run_hf_retrieval_hypothesis_uses_loaded_records(monkeypatch: pytest.Mon
         batch_size=2,
         candidate_pool_size=3,
         metrics_ks=(1, 3),
+        max_dense_score_elements=4,
     )
     markdown = render_hf_retrieval_hypothesis_markdown(report)
 

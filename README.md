@@ -21,6 +21,7 @@ The implementation prioritizes shape safety, numerical stability, deterministic 
 - `src/grab_jax`: jax implementation.
 - `scripts`: runnable synthetic demos.
 - `docs/implementation_notes.md`: conservative choices that differ from the most direct spec defaults.
+- `docs/grab_family_guide.md`: conceptual guide to what GRAB, HS, CS, and Hybrid actually are.
 - `docs/integration_guide.md`: torch and jax call-pattern guide.
 - `docs/shape_mask_cookbook.md`: accepted shapes, masks, and anchor broadcast forms.
 - `docs/which_grab_variant.md`: short chooser for HS, CS, and Hybrid.
@@ -176,6 +177,8 @@ python scripts/run_grab_hf_retrieval_supervised.py --module hybrid --dataset mte
 
 This workflow trains a matched learned dense reranker and a GRAB reranker on retrieval qrels, then compares them on a held-out qrels split. It is the most informative real-data retrieval path in the repo right now because it tells us whether GRAB adds value beyond a trainable dense baseline rather than only against frozen or no-op baselines.
 
+For larger corpora, the supervised retrieval CLI also exposes `--max-dense-score-elements`. That caps the size of each dense score block and triggers chunked top-k retrieval instead of materializing a full query-by-corpus matrix.
+
 Config-driven experiment runner:
 
 ```bash
@@ -196,6 +199,7 @@ The experimental torch layer includes `MultiHeadHybridGRAB`, `ReScoredHybridGRAB
 ## Documentation
 
 - [Integration Guide](F:/_codex/AMPAMP/docs/integration_guide.md)
+- [GRAB Family Guide](F:/_codex/AMPAMP/docs/grab_family_guide.md)
 - [Shape and Mask Cookbook](F:/_codex/AMPAMP/docs/shape_mask_cookbook.md)
 - [Which GRAB Variant Should I Use?](F:/_codex/AMPAMP/docs/which_grab_variant.md)
 - [Metrics Guide](F:/_codex/AMPAMP/docs/metrics_guide.md)
