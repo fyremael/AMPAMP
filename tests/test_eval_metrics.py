@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import pytest
-import torch
 
-
-pytest.importorskip("torch")
+torch = pytest.importorskip("torch")
 
 from grab_torch import (
     classification_probabilities_from_hidden,

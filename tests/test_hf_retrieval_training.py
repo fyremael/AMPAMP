@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 
 from grab_torch.hf_retrieval_training import (
     _HybridRetrievalReranker,
