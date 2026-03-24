@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import pytest
-import torch
 
-
-pytest.importorskip("torch")
+torch = pytest.importorskip("torch")
 
 from grab_torch.hf_text import (
     build_text_classification_grab_inputs,

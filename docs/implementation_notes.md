@@ -193,3 +193,31 @@ This is a pragmatic optimization choice so the reranker can actually learn from 
 The supervised retrieval study optimizes listwise losses over a fixed candidate pool per query.
 
 It is not full end-to-end retriever training and it is not ANN serving infrastructure. This keeps the workflow lightweight and scientifically useful for qrels-based GRAB evaluation, while leaving large-scale index and recall engineering as separate future work.
+
+## Dense Retrieval Candidate Search Falls Back to Chunked Top-K
+
+The Hugging Face retrieval workflows no longer require the full query-by-corpus score matrix to fit in memory.
+
+When the full dense matrix would exceed `max_dense_score_elements`, the implementation now switches to chunked dense top-k search and only keeps the best candidate scores and indices per query. This keeps the workflow reranking-first and exact for the requested top-k cutoffs, while making larger corpora like `mteb/fiqa` practical without introducing ANN infrastructure.
+
+## Empty Public-Corpus Rows Are Dropped
+
+Some public Hugging Face retrieval corpora contain blank documents.
+
+The loader now drops empty corpus rows and filters qrels against the surviving corpus ids instead of failing the entire benchmark. This is a conservative data-hygiene choice, not a modeling trick.
+
+## Supervised Retrieval Evaluation Is Batched
+
+The supervised retrieval evaluator now scores train and eval splits in batches.
+
+That change is purely about scale and diagnostics. It avoids out-of-memory failures on larger qrels splits while preserving the same listwise loss and ranking metrics.
+
+## Hybrid Supervised Retrieval Uses Residual Score Blending
+
+Strong transformer retrieval encoders can already produce a good reranking signal before any supervised GRAB finetuning.
+
+On FiQA, both the learned dense baseline and the old trainable Hybrid path reached their best `nDCG@10` at epoch `0` once checkpoint selection was made honest. The supervised objective was often training away from the strongest starting point rather than improving it.
+
+The supervised `HybridGRAB` reranker now blends its GRAB score as a bounded residual correction on top of the frozen dense similarity score. The blend scalar is initialized conservatively and learned during finetuning. This keeps the strong first-stage ranking intact while still letting Hybrid add a reranking correction when it helps.
+
+In practice this moved FiQA back into a small but reproducible win for Hybrid over the trainable dense baseline, while keeping optimizer traces clean. The current caveat is that the gain comes from a stabilized zero-shot residual blend more than from large supervised movement after epoch `0`.

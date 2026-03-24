@@ -47,9 +47,10 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--learning-rate", type=float, default=5e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--grad-clip-max-norm", type=float, default=1.0)
-    parser.add_argument("--aux-loss-weight", type=float, default=0.25)
+    parser.add_argument("--aux-loss-weight", type=float, default=None)
     parser.add_argument("--candidate-pool-size", type=int, default=256)
     parser.add_argument("--metrics-ks", type=_parse_csv_ints, default=(1, 3, 5, 10))
+    parser.add_argument("--max-dense-score-elements", type=int, default=25_000_000)
     parser.add_argument("--transformer-model", default="sentence-transformers/multi-qa-MiniLM-L6-cos-v1")
     parser.add_argument("--max-length", type=int, default=256)
     parser.add_argument("--device", default=None)
@@ -61,6 +62,7 @@ def _parse_args() -> argparse.Namespace:
         choices=("similarity", "centered_similarity", "self_top1"),
         default="similarity",
     )
+    parser.add_argument("--hybrid-score-blend-init", type=float, default=0.2)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--output-json", type=Path, default=None)
     parser.add_argument("--output-markdown", type=Path, default=None)
@@ -86,6 +88,7 @@ def main() -> None:
         device=args.device,
         candidate_pool_size=args.candidate_pool_size,
         metrics_ks=args.metrics_ks,
+        max_dense_score_elements=args.max_dense_score_elements,
         train_epochs=args.train_epochs,
         learning_rate=args.learning_rate,
         weight_decay=args.weight_decay,
@@ -95,6 +98,7 @@ def main() -> None:
         max_eval_queries=args.max_eval_queries,
         max_corpus_examples=args.max_corpus_examples,
         mark_signal_mode=args.mark_signal_mode,
+        hybrid_score_blend_init=args.hybrid_score_blend_init,
         seed=args.seed,
     )
     markdown = render_hf_retrieval_supervised_markdown(report)

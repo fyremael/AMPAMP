@@ -1,10 +1,8 @@
 from __future__ import annotations
 
 import pytest
-import torch
 
-
-pytest.importorskip("torch")
+torch = pytest.importorskip("torch")
 
 from grab_torch import GRABConfig, MultiHeadHybridGRAB, ReScoredHybridGRAB, adapt_memory_bank
 from grab_torch.benchmarks import _build_retrieval_case

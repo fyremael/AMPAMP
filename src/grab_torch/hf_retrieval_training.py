@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import copy
+import math
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -9,7 +11,7 @@ from torch import Tensor, nn
 from .config import GRABConfig
 from .hf_retrieval import (
     _candidate_pool_diagnostics,
-    _dense_score_matrix,
+    _dense_topk_search,
     _module_variant_name,
     _rankings_from_indices,
     _summarize_numeric,
@@ -105,25 +107,45 @@ class _HybridRetrievalReranker(nn.Module):
         config: GRABConfig,
         *,
         mark_signal_mode: str,
+        score_blend_init: float,
     ) -> None:
         super().__init__()
         self.encoder = _ProjectionEncoder(input_dim=input_dim, hidden_dim=hidden_dim)
         self.hybrid = HybridGRAB(config)
         self.mark_signal_mode = mark_signal_mode
+        self.score_blend_logit = nn.Parameter(
+            torch.tensor(_logit_from_probability(score_blend_init), dtype=torch.float32)
+        )
+
+    def _score_blend_alpha(self) -> Tensor:
+        """Return the bounded residual-score interpolation weight."""
+
+        return torch.sigmoid(self.score_blend_logit)
 
     def forward(self, query_features: Tensor, candidate_memory_features: Tensor) -> tuple[Tensor, dict[str, Tensor]]:
         """Return Hybrid reranking scores plus merged Hybrid metrics."""
 
+        base_query = l2_normalize(query_features, eps=1e-8)
+        base_memory = l2_normalize(candidate_memory_features, eps=1e-8)
+        base_scores = torch.einsum("bd,bkd->bk", base_query, base_memory)
         query_repr = self.encoder.encode_queries(query_features)
         memory_repr = self.encoder.encode_memories(candidate_memory_features)
         base_logits = self.hybrid.config.beta * torch.einsum("bd,bkd->bk", query_repr, memory_repr)
         mark_signal = _build_mark_signal(base_logits, mode=self.mark_signal_mode)
         hidden, coeffs, logits, metrics = self.hybrid(query_repr, memory_repr, base_logits, mark_signal)
-        scores = torch.einsum("bd,bkd->bk", hidden, memory_repr)
+        hybrid_scores = torch.einsum("bd,bkd->bk", hidden, memory_repr)
+        score_blend_alpha = self._score_blend_alpha().to(device=hybrid_scores.device, dtype=hybrid_scores.dtype)
+        scores = base_scores + score_blend_alpha * (hybrid_scores - base_scores)
         merged = dict(metrics)
         merged["scores"] = scores
         merged["coeffs"] = coeffs
         merged["logits"] = logits
+        merged["score_blend_alpha"] = torch.full(
+            (scores.shape[0],),
+            float(score_blend_alpha.detach().item()),
+            device=scores.device,
+            dtype=scores.dtype,
+        )
         return scores, merged
 
 
@@ -149,11 +171,12 @@ def run_hf_retrieval_supervised_study(
     learning_rate: float = 5e-3,
     weight_decay: float = 1e-4,
     grad_clip_max_norm: float = 1.0,
-    aux_loss_weight: float = 0.25,
+    aux_loss_weight: float | None = None,
     max_train_queries: int | None = None,
     max_eval_queries: int | None = None,
     max_corpus_examples: int | None = None,
     mark_signal_mode: str = "similarity",
+    hybrid_score_blend_init: float = 0.2,
     max_dense_score_elements: int = 25_000_000,
     seed: int = 7,
 ) -> dict[str, Any]:
@@ -176,7 +199,10 @@ def run_hf_retrieval_supervised_study(
         raise ValueError("batch_size must be positive.")
     if grad_clip_max_norm <= 0.0:
         raise ValueError("grad_clip_max_norm must be positive.")
-    if aux_loss_weight < 0.0:
+    if not 0.0 <= hybrid_score_blend_init <= 1.0:
+        raise ValueError("hybrid_score_blend_init must be between 0 and 1.")
+    resolved_aux_loss_weight = _resolve_aux_loss_weight(module_name, aux_loss_weight)
+    if resolved_aux_loss_weight < 0.0:
         raise ValueError("aux_loss_weight must be non-negative.")
 
     train_bundle = load_hf_retrieval_data(
@@ -250,6 +276,7 @@ def run_hf_retrieval_supervised_study(
         hidden_dim=resolved_hidden_dim,
         num_memories=candidate_pool_size,
     )
+    resolved_primary_metric = _resolve_primary_metric(primary_metric, metrics_ks=metrics_ks)
 
     resolved_device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     corpus_features = corpus_features.to(device=resolved_device, dtype=torch.float32)
@@ -293,6 +320,7 @@ def run_hf_retrieval_supervised_study(
         hidden_dim=resolved_hidden_dim,
         config=module_config,
         mark_signal_mode=mark_signal_mode,
+        hybrid_score_blend_init=hybrid_score_blend_init,
     ).to(resolved_device)
 
     dense_report = _train_supervised_variant(
@@ -311,6 +339,7 @@ def run_hf_retrieval_supervised_study(
         aux_loss_weight=0.0,
         seed=seed,
         is_grab_variant=False,
+        selection_metric=resolved_primary_metric,
     )
     module_report = _train_supervised_variant(
         variant_name=f"{_module_variant_name(module_name)}_trained",
@@ -325,12 +354,12 @@ def run_hf_retrieval_supervised_study(
         grad_clip_max_norm=grad_clip_max_norm,
         train_epochs=train_epochs,
         batch_size=batch_size,
-        aux_loss_weight=aux_loss_weight,
+        aux_loss_weight=resolved_aux_loss_weight,
         seed=seed,
         is_grab_variant=True,
+        selection_metric=resolved_primary_metric,
     )
 
-    resolved_primary_metric = _resolve_primary_metric(primary_metric, metrics_ks=metrics_ks)
     baseline_metrics = dense_report["eval_metrics"]
     module_metrics = module_report["eval_metrics"]
     improvement = float(module_metrics[resolved_primary_metric] - baseline_metrics[resolved_primary_metric])
@@ -358,7 +387,8 @@ def run_hf_retrieval_supervised_study(
             "weight_decay": weight_decay,
             "batch_size": batch_size,
             "grad_clip_max_norm": grad_clip_max_norm,
-            "aux_loss_weight": aux_loss_weight,
+            "aux_loss_weight": resolved_aux_loss_weight,
+            "hybrid_score_blend_init": hybrid_score_blend_init if module_name == "hybrid" else None,
             "seed": seed,
         },
         "candidate_pool_diagnostics": {
@@ -442,6 +472,10 @@ def render_hf_retrieval_supervised_markdown(report: Mapping[str, Any]) -> str:
         "",
         "## Training Curves",
         "",
+        f"- Selection metric: `{baseline['selection_metric']}`",
+        f"- Best epoch ({baseline_variant}): `{baseline['best_epoch']}`",
+        f"- Best epoch ({module_variant}): `{module['best_epoch']}`",
+        "",
         "| Variant | Initial train loss | Final train loss | Initial eval loss | Final eval loss |",
         "| --- | ---: | ---: | ---: | ---: |",
         "| {baseline} | {train_init:.4f} | {train_final:.4f} | {eval_init:.4f} | {eval_final:.4f} |".format(
@@ -489,6 +523,7 @@ def _train_supervised_variant(
     aux_loss_weight: float,
     seed: int,
     is_grab_variant: bool,
+    selection_metric: str,
 ) -> dict[str, Any]:
     """Train one retrieval variant and return history, metrics, and optimizer summaries."""
 
@@ -501,6 +536,7 @@ def _train_supervised_variant(
         "eval_loss": [],
         "eval_positive_mass": [],
         "eval_ndcg_at_10": [],
+        "eval_selection_metric": [],
     }
     optimizer_history: dict[str, list[float]] = {}
 
@@ -512,6 +548,7 @@ def _train_supervised_variant(
         metrics_ks=metrics_ks,
         is_grab_variant=is_grab_variant,
         aux_loss_weight=aux_loss_weight,
+        batch_size=batch_size,
     )
     initial_train = _evaluate_supervised_variant(
         model=model,
@@ -521,15 +558,21 @@ def _train_supervised_variant(
         metrics_ks=metrics_ks,
         is_grab_variant=is_grab_variant,
         aux_loss_weight=aux_loss_weight,
+        batch_size=batch_size,
     )
     history["train_loss"].append(initial_train["summary"]["loss_mean"])
     history["train_positive_mass"].append(initial_train["summary"]["positive_mass_mean"])
     history["eval_loss"].append(initial_eval["summary"]["loss_mean"])
     history["eval_positive_mass"].append(initial_eval["summary"]["positive_mass_mean"])
     history["eval_ndcg_at_10"].append(initial_eval["metrics"].get("ndcg_at_10", 0.0))
+    history["eval_selection_metric"].append(initial_eval["metrics"].get(selection_metric, float("-inf")))
+
+    best_metric = float(initial_eval["metrics"].get(selection_metric, float("-inf")))
+    best_epoch = 0
+    best_state = copy.deepcopy(model.state_dict())
 
     num_queries = int(train_split["query_features"].shape[0])
-    for _ in range(train_epochs):
+    for epoch in range(1, train_epochs + 1):
         query_order = torch.randperm(num_queries, generator=permutation_generator, device=train_split["query_features"].device)
         model.train()
         for start in range(0, num_queries, batch_size):
@@ -570,6 +613,7 @@ def _train_supervised_variant(
             metrics_ks=metrics_ks,
             is_grab_variant=is_grab_variant,
             aux_loss_weight=aux_loss_weight,
+            batch_size=batch_size,
         )
         train_report = _evaluate_supervised_variant(
             model=model,
@@ -579,12 +623,21 @@ def _train_supervised_variant(
             metrics_ks=metrics_ks,
             is_grab_variant=is_grab_variant,
             aux_loss_weight=aux_loss_weight,
+            batch_size=batch_size,
         )
         history["train_loss"].append(train_report["summary"]["loss_mean"])
         history["train_positive_mass"].append(train_report["summary"]["positive_mass_mean"])
         history["eval_loss"].append(eval_report["summary"]["loss_mean"])
         history["eval_positive_mass"].append(eval_report["summary"]["positive_mass_mean"])
         history["eval_ndcg_at_10"].append(eval_report["metrics"].get("ndcg_at_10", 0.0))
+        current_metric = float(eval_report["metrics"].get(selection_metric, float("-inf")))
+        history["eval_selection_metric"].append(current_metric)
+        if current_metric > best_metric:
+            best_metric = current_metric
+            best_epoch = epoch
+            best_state = copy.deepcopy(model.state_dict())
+
+    model.load_state_dict(best_state)
 
     final_eval = _evaluate_supervised_variant(
         model=model,
@@ -594,6 +647,7 @@ def _train_supervised_variant(
         metrics_ks=metrics_ks,
         is_grab_variant=is_grab_variant,
         aux_loss_weight=aux_loss_weight,
+        batch_size=batch_size,
     )
     final_train = _evaluate_supervised_variant(
         model=model,
@@ -603,6 +657,7 @@ def _train_supervised_variant(
         metrics_ks=metrics_ks,
         is_grab_variant=is_grab_variant,
         aux_loss_weight=aux_loss_weight,
+        batch_size=batch_size,
     )
 
     return {
@@ -614,6 +669,9 @@ def _train_supervised_variant(
         "train_summary": final_train["summary"],
         "eval_metrics": final_eval["metrics"],
         "optimizer_summary": _summarize_optimizer_history(optimizer_history),
+        "selection_metric": selection_metric,
+        "best_epoch": int(best_epoch),
+        "best_selection_metric": float(best_metric),
     }
 
 
@@ -626,31 +684,66 @@ def _evaluate_supervised_variant(
     metrics_ks: Sequence[int],
     is_grab_variant: bool,
     aux_loss_weight: float,
+    batch_size: int,
 ) -> dict[str, Any]:
     """Evaluate one trained variant on a prepared candidate-pool split."""
 
     model.eval()
+    rankings: dict[str, list[str]] = {}
+    totals = {
+        "loss_total": 0.0,
+        "primary_loss_total": 0.0,
+        "aux_loss_total": 0.0,
+        "positive_mass_total": 0.0,
+        "valid_query_count": 0.0,
+        "query_count": 0.0,
+        "positive_query_total": 0.0,
+    }
+    metric_totals: dict[str, float] = {}
     with torch.inference_mode():
-        loss, summary, payload = _supervised_batch_loss(
-            model=model,
-            query_features=split["query_features"],
-            candidate_indices=split["candidate_indices"],
-            corpus_features=split["corpus_features"],
-            target_weights=split["target_weights"],
-            valid_targets=split["valid_targets"],
-            aux_loss_weight=aux_loss_weight,
-            is_grab_variant=is_grab_variant,
-        )
-        rankings = _rankings_from_candidate_scores(
-            candidate_indices=split["candidate_indices"],
-            scores=payload["scores"],
-            corpus_ids=corpus_ids,
-            query_ids=split["query_ids"],
-            top_k=max(metrics_ks),
-        )
+        num_queries = int(split["query_features"].shape[0])
+        for start in range(0, num_queries, batch_size):
+            end = min(start + batch_size, num_queries)
+            _, summary, payload = _supervised_batch_loss(
+                model=model,
+                query_features=split["query_features"][start:end],
+                candidate_indices=split["candidate_indices"][start:end],
+                corpus_features=split["corpus_features"],
+                target_weights=split["target_weights"][start:end],
+                valid_targets=split["valid_targets"][start:end],
+                aux_loss_weight=aux_loss_weight,
+                is_grab_variant=is_grab_variant,
+            )
+            for name in ("loss_total", "primary_loss_total", "aux_loss_total", "positive_mass_total", "valid_query_count", "query_count", "positive_query_total"):
+                totals[name] += float(summary[name])
+            for name, value in summary.items():
+                if not name.endswith("_mean") or name in {"loss_mean", "primary_loss_mean", "aux_loss_mean", "positive_mass_mean"}:
+                    continue
+                metric_totals[name] = metric_totals.get(name, 0.0) + (float(value) * float(summary["query_count"]))
+            if qrels is not None:
+                rankings.update(
+                    _rankings_from_candidate_scores(
+                        candidate_indices=split["candidate_indices"][start:end],
+                        scores=payload["scores"],
+                        corpus_ids=corpus_ids,
+                        query_ids=split["query_ids"][start:end],
+                        top_k=max(metrics_ks),
+                    )
+                )
         metrics = _summarize_rankings(rankings, qrels, ks=metrics_ks) if qrels is not None else {}
+    valid_count = max(totals["valid_query_count"], 1.0)
+    query_count = max(totals["query_count"], 1.0)
+    summary = {
+        "loss_mean": totals["loss_total"] / valid_count,
+        "primary_loss_mean": totals["primary_loss_total"] / valid_count,
+        "aux_loss_mean": totals["aux_loss_total"] / valid_count if is_grab_variant else 0.0,
+        "positive_mass_mean": totals["positive_mass_total"] / valid_count,
+        "positive_query_fraction": totals["positive_query_total"] / query_count,
+    }
+    for name, total in metric_totals.items():
+        summary[name] = total / query_count
     return {
-        "loss": float(loss.item()),
+        "loss": float(summary["loss_mean"]),
         "summary": summary,
         "metrics": metrics,
     }
@@ -693,6 +786,13 @@ def _supervised_batch_loss(
             (positive_mass * valid_targets.to(dtype=scores.dtype)).sum().item() / float(valid_count.item())
         ),
         "positive_query_fraction": float(valid_targets.to(dtype=scores.dtype).mean().item()),
+        "loss_total": float((loss.detach() * valid_count).item()),
+        "primary_loss_total": float((primary_loss * valid_targets.to(dtype=scores.dtype)).sum().item()),
+        "aux_loss_total": float((aux_loss.detach() * valid_count).item()) if is_grab_variant else 0.0,
+        "positive_mass_total": float((positive_mass * valid_targets.to(dtype=scores.dtype)).sum().item()),
+        "valid_query_count": float(valid_count.item()),
+        "query_count": float(query_features.shape[0]),
+        "positive_query_total": float(valid_targets.to(dtype=scores.dtype).sum().item()),
     }
     summary.update(_extract_metric_means(metrics))
     return loss, summary, {"scores": scores}
@@ -714,8 +814,12 @@ def _prepare_supervised_split(
 ) -> dict[str, Tensor | list[str] | dict[str, float]]:
     """Build static candidate pools and target distributions for one retrieval split."""
 
-    dense_scores = _dense_score_matrix(query_features, corpus_features, max_elements=max_dense_score_elements)
-    candidate_indices = torch.topk(dense_scores, k=min(candidate_pool_size, dense_scores.shape[-1]), dim=-1).indices
+    _, candidate_indices = _dense_topk_search(
+        query_features,
+        corpus_features,
+        top_k=candidate_pool_size,
+        max_elements=max_dense_score_elements,
+    )
     if inject_positives:
         candidate_indices = _inject_positive_documents(
             candidate_indices=candidate_indices,
@@ -826,6 +930,7 @@ def _build_supervised_module(
     hidden_dim: int,
     config: GRABConfig,
     mark_signal_mode: str,
+    hybrid_score_blend_init: float,
 ) -> nn.Module:
     """Instantiate the requested supervised GRAB reranker."""
 
@@ -836,6 +941,7 @@ def _build_supervised_module(
         hidden_dim=hidden_dim,
         config=config,
         mark_signal_mode=mark_signal_mode,
+        score_blend_init=hybrid_score_blend_init,
     )
 
 
@@ -881,6 +987,21 @@ def _resolve_primary_metric(primary_metric: str, *, metrics_ks: Sequence[int]) -
     return f"ndcg_at_{max(metrics_ks)}"
 
 
+def _resolve_aux_loss_weight(module_name: str, aux_loss_weight: float | None) -> float:
+    """Resolve module-specific auxiliary-loss defaults for supervised retrieval."""
+
+    if aux_loss_weight is not None:
+        return float(aux_loss_weight)
+    return 0.25 if module_name == "hybrid" else 0.0
+
+
+def _logit_from_probability(value: float, *, eps: float = 1e-6) -> float:
+    """Convert a probability into a finite logit for scalar parameter initialization."""
+
+    clipped = min(max(value, eps), 1.0 - eps)
+    return math.log(clipped / (1.0 - clipped))
+
+
 def _adapt_supervised_retrieval_config(config: GRABConfig, *, hidden_dim: int, num_memories: int) -> GRABConfig:
     """Adapt a config so it matches the encoded retrieval shapes."""
 
@@ -917,6 +1038,7 @@ def _extract_metric_means(metrics: Mapping[str, Tensor]) -> dict[str, float]:
         "hybrid_retrieval_norm",
         "cs_coeff_entropy",
         "hs_cosine_delta",
+        "score_blend_alpha",
     ):
         value = metrics.get(name)
         if value is None:

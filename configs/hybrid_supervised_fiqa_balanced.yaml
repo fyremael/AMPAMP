@@ -1,0 +1,14 @@
+hidden_dim: 1
+num_memories: 64
+num_steps: 1
+beta: 3.0
+eta: 0.1
+lambda_base: 1.0
+tau: 0.0
+gate_init: 0.08
+use_gated_residual: true
+learnable_gate: true
+temperature: 0.95
+top_k: 64
+metrics_top_k: 10
+anchor_mode: sequence_mean

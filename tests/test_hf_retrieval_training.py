@@ -3,10 +3,14 @@ from __future__ import annotations
 import math
 
 import pytest
-import torch
+torch = pytest.importorskip("torch")
 
 from grab_torch.hf_retrieval_training import (
+    _HybridRetrievalReranker,
+    _adapt_supervised_retrieval_config,
+    _default_supervised_retrieval_config,
     _inject_positive_documents,
+    _logit_from_probability,
     render_hf_retrieval_supervised_markdown,
     run_hf_retrieval_supervised_study,
 )
@@ -29,6 +33,39 @@ def test_inject_positive_documents_adds_missing_positive() -> None:
 
     assert 3 in injected[0].tolist()
     assert injected[1].tolist() == [1, 2, 3]
+
+
+def test_hybrid_reranker_blends_base_and_hybrid_scores() -> None:
+    query_features = torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32)
+    candidate_memory = torch.tensor(
+        [[[1.0, 0.0, 0.0, 0.0], [0.6, 0.8, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]]],
+        dtype=torch.float32,
+    )
+    config = _adapt_supervised_retrieval_config(
+        _default_supervised_retrieval_config("hybrid", hidden_dim=4, num_memories=3),
+        hidden_dim=4,
+        num_memories=3,
+    )
+    model = _HybridRetrievalReranker(
+        input_dim=4,
+        hidden_dim=4,
+        config=config,
+        mark_signal_mode="similarity",
+        score_blend_init=0.2,
+    )
+    model.eval()
+
+    with torch.no_grad():
+        model.score_blend_logit.fill_(-20.0)
+        scores_base, _ = model(query_features, candidate_memory)
+        model.score_blend_logit.fill_(20.0)
+        scores_hybrid, _ = model(query_features, candidate_memory)
+        model.score_blend_logit.fill_(_logit_from_probability(0.25))
+        scores_blended, metrics = model(query_features, candidate_memory)
+
+    expected = scores_base + 0.25 * (scores_hybrid - scores_base)
+    assert torch.allclose(scores_blended, expected, atol=1e-5, rtol=1e-5)
+    assert metrics["score_blend_alpha"].mean().item() == pytest.approx(0.25, abs=1e-5)
 
 
 def test_supervised_retrieval_study_reports_expected_structure(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -90,7 +127,7 @@ def test_supervised_retrieval_study_reports_expected_structure(monkeypatch: pyte
         module_name="hs",
         dataset_name="synthetic/retrieval",
         encoder="hash",
-        batch_size=2,
+        batch_size=1,
         candidate_pool_size=3,
         metrics_ks=(1, 3),
         train_epochs=4,
@@ -98,12 +135,15 @@ def test_supervised_retrieval_study_reports_expected_structure(monkeypatch: pyte
         weight_decay=0.0,
         grad_clip_max_norm=1.0,
         device="cpu",
+        max_dense_score_elements=4,
         seed=11,
     )
 
     assert report["metadata"]["study"] == "hf_retrieval_supervised"
     assert set(report["variants"]) == {"dense_trained", "hs_grab_trained"}
     assert len(report["variants"]["dense_trained"]["history"]["train_loss"]) == 5
+    assert report["variants"]["dense_trained"]["best_epoch"] >= 0
+    assert report["variants"]["hs_grab_trained"]["selection_metric"] == "ndcg_at_3"
     assert report["candidate_pool_diagnostics"]["train"]["candidate_pool_hit_rate"] == 1.0
     assert math.isfinite(report["variants"]["dense_trained"]["eval_metrics"]["ndcg_at_1"])
     assert (
@@ -114,3 +154,22 @@ def test_supervised_retrieval_study_reports_expected_structure(monkeypatch: pyte
     markdown = render_hf_retrieval_supervised_markdown(report)
     assert "dense_trained" in markdown
     assert "hs_grab_trained" in markdown
+    assert "Best epoch" in markdown
+
+
+def test_supervised_retrieval_study_rejects_invalid_hybrid_score_blend() -> None:
+    with pytest.raises(ValueError, match="hybrid_score_blend_init"):
+        run_hf_retrieval_supervised_study(
+            module_name="hybrid",
+            dataset_name="synthetic/retrieval",
+            encoder="hash",
+            batch_size=1,
+            candidate_pool_size=3,
+            metrics_ks=(1, 3),
+            train_epochs=1,
+            learning_rate=1e-2,
+            weight_decay=0.0,
+            grad_clip_max_norm=1.0,
+            hybrid_score_blend_init=1.5,
+            device="cpu",
+        )

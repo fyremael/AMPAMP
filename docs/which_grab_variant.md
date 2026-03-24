@@ -2,6 +2,8 @@
 
 This page is the short decision guide for choosing between `HSGRAB`, `CSGRAB`, and `HybridGRAB`.
 
+If you want the longer conceptual explanation of what each variant consists of and how the data flows through the family, start with [grab_family_guide.md](/F:/_codex/AMPAMP/docs/grab_family_guide.md).
+
 ## Quick Rule
 
 - Use `HSGRAB` when your main object is a hidden vector and you want a geometry-preserving update from retrieved directions.

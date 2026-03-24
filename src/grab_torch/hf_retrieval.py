@@ -62,6 +62,11 @@ def load_hf_retrieval_data(
     corpus_records = _extract_corpus_records(corpus_dataset, text_columns=corpus_text_columns)
     query_records = _extract_query_records(queries_dataset, text_column=query_text_column)
     qrels_records = _extract_qrels_records(qrels_dataset)
+    qrels_records, query_records = _filter_qrels_to_available_corpus(
+        qrels_records,
+        query_records,
+        corpus_ids=set(corpus_records),
+    )
 
     selected_query_ids = sorted(qrels_records)
     if max_query_examples is not None and len(selected_query_ids) > max_query_examples:
@@ -333,19 +338,20 @@ def _evaluate_retrieval_case(
 ) -> dict[str, Any]:
     """Evaluate one retrieval split against a dense baseline."""
 
-    dense_scores = _dense_score_matrix(
+    dense_topk_scores, dense_topk_indices = _dense_topk_search(
         query_features,
         corpus_features,
+        top_k=candidate_pool_size,
         max_elements=max_dense_score_elements,
     )
-    candidate_pool_size = min(candidate_pool_size, dense_scores.shape[-1])
-    dense_topk = torch.topk(dense_scores, k=candidate_pool_size, dim=-1)
-    candidate_indices = dense_topk.indices
+    candidate_pool_size = min(candidate_pool_size, dense_topk_indices.shape[-1])
+    candidate_indices = dense_topk_indices[:, :candidate_pool_size]
+    candidate_scores = dense_topk_scores[:, :candidate_pool_size]
 
     qrels = dataset_bundle["qrels"]
     baseline_rankings = _rankings_from_indices(
         corpus_ids,
-        torch.topk(dense_scores, k=metrics_ks[-1], dim=-1).indices,
+        candidate_indices[:, : metrics_ks[-1]],
         query_ids=query_ids,
     )
     baseline_metrics = _summarize_rankings(
@@ -371,7 +377,7 @@ def _evaluate_retrieval_case(
             batch_queries = query_features[start:end]
             batch_candidate_indices = candidate_indices[start:end]
             batch_memory = corpus_features[batch_candidate_indices]
-            batch_base_logits = dense_scores[start:end].gather(dim=-1, index=batch_candidate_indices)
+            batch_base_logits = candidate_scores[start:end]
 
             if module_name == "hs":
                 hidden, metrics = model(batch_queries, batch_memory)
@@ -541,10 +547,13 @@ def _extract_corpus_records(dataset, *, text_columns: Sequence[str]) -> dict[str
     for row in dataset:
         pieces = [str(row[column]).strip() for column in text_columns if column in row and str(row[column]).strip()]
         if not pieces:
-            raise ValueError(
-                f"Corpus row {row.get(required_id_column, '<unknown>')!r} did not contain any usable text columns from {tuple(text_columns)}."
-            )
+            continue
         records[str(row[required_id_column])] = "\n\n".join(pieces)
+    if not records:
+        raise ValueError(
+            "Corpus split did not contain any usable text rows after filtering empty text columns "
+            f"{tuple(text_columns)}."
+        )
     return records
 
 
@@ -575,13 +584,38 @@ def _extract_qrels_records(dataset) -> dict[str, dict[str, float]]:
     return qrels
 
 
+def _filter_qrels_to_available_corpus(
+    qrels: Mapping[str, Mapping[str, float]],
+    queries: Mapping[str, str],
+    *,
+    corpus_ids: set[str],
+) -> tuple[dict[str, dict[str, float]], dict[str, str]]:
+    """Drop qrel edges that point to unavailable corpus rows and remove empty queries."""
+
+    filtered_qrels: dict[str, dict[str, float]] = {}
+    filtered_queries: dict[str, str] = {}
+    for query_id, relevant in qrels.items():
+        filtered_relevant = {
+            doc_id: float(score)
+            for doc_id, score in relevant.items()
+            if doc_id in corpus_ids and float(score) > 0.0
+        }
+        if not filtered_relevant or query_id not in queries:
+            continue
+        filtered_qrels[query_id] = filtered_relevant
+        filtered_queries[query_id] = queries[query_id]
+    if not filtered_qrels:
+        raise ValueError("No qrels remained after filtering against the available corpus rows.")
+    return filtered_qrels, filtered_queries
+
+
 def _dense_score_matrix(
     queries: Tensor,
     corpus: Tensor,
     *,
     max_elements: int,
 ) -> Tensor:
-    """Compute a dense query-document score matrix with a conservative safety guard."""
+    """Compute a dense query-document score matrix when the full matrix is still reasonable."""
 
     queries = l2_normalize(torch.as_tensor(queries, dtype=torch.float32), eps=1e-8)
     corpus = l2_normalize(torch.as_tensor(corpus, dtype=torch.float32), eps=1e-8)
@@ -590,9 +624,72 @@ def _dense_score_matrix(
         raise ValueError(
             "The dense query-document score matrix would contain "
             f"{num_elements} elements, which exceeds max_dense_score_elements={max_elements}. "
-            "Lower the query/corpus limits or add an ANN first-stage retriever."
+            "Lower the query/corpus limits or use chunked top-k retrieval instead."
         )
     return torch.matmul(queries, corpus.transpose(0, 1))
+
+
+def _dense_topk_search(
+    queries: Tensor,
+    corpus: Tensor,
+    *,
+    top_k: int,
+    max_elements: int,
+) -> tuple[Tensor, Tensor]:
+    """Return dense top-k scores and indices without materializing oversized full matrices."""
+
+    queries = l2_normalize(torch.as_tensor(queries, dtype=torch.float32), eps=1e-8)
+    corpus = l2_normalize(torch.as_tensor(corpus, dtype=torch.float32), eps=1e-8)
+    if top_k <= 0:
+        raise ValueError(f"top_k must be positive, received {top_k}.")
+    if max_elements <= 0:
+        raise ValueError(f"max_elements must be positive, received {max_elements}.")
+
+    resolved_top_k = min(int(top_k), int(corpus.shape[0]))
+    num_elements = int(queries.shape[0] * corpus.shape[0])
+    if num_elements <= max_elements:
+        dense_scores = torch.matmul(queries, corpus.transpose(0, 1))
+        topk = torch.topk(dense_scores, k=resolved_top_k, dim=-1)
+        return topk.values, topk.indices
+
+    query_chunk_size = max(1, min(int(queries.shape[0]), int(max_elements // max(1, corpus.shape[0]))))
+    if query_chunk_size == 1:
+        corpus_chunk_size = max(1, min(int(corpus.shape[0]), int(max_elements)))
+    else:
+        corpus_chunk_size = int(corpus.shape[0])
+
+    top_scores_chunks: list[Tensor] = []
+    top_indices_chunks: list[Tensor] = []
+    for query_start in range(0, int(queries.shape[0]), query_chunk_size):
+        query_end = min(query_start + query_chunk_size, int(queries.shape[0]))
+        query_chunk = queries[query_start:query_end]
+        best_scores = torch.full(
+            (query_chunk.shape[0], resolved_top_k),
+            fill_value=float("-inf"),
+            dtype=query_chunk.dtype,
+            device=query_chunk.device,
+        )
+        best_indices = torch.zeros(
+            (query_chunk.shape[0], resolved_top_k),
+            dtype=torch.long,
+            device=query_chunk.device,
+        )
+        for corpus_start in range(0, int(corpus.shape[0]), corpus_chunk_size):
+            corpus_end = min(corpus_start + corpus_chunk_size, int(corpus.shape[0]))
+            corpus_chunk = corpus[corpus_start:corpus_end]
+            scores = torch.matmul(query_chunk, corpus_chunk.transpose(0, 1))
+            local_k = min(resolved_top_k, int(scores.shape[-1]))
+            local_top = torch.topk(scores, k=local_k, dim=-1)
+            local_scores = local_top.values
+            local_indices = local_top.indices + corpus_start
+            combined_scores = torch.cat([best_scores, local_scores], dim=-1)
+            combined_indices = torch.cat([best_indices, local_indices], dim=-1)
+            keep_positions = torch.topk(combined_scores, k=resolved_top_k, dim=-1).indices
+            best_scores = combined_scores.gather(dim=-1, index=keep_positions)
+            best_indices = combined_indices.gather(dim=-1, index=keep_positions)
+        top_scores_chunks.append(best_scores)
+        top_indices_chunks.append(best_indices)
+    return torch.cat(top_scores_chunks, dim=0), torch.cat(top_indices_chunks, dim=0)
 
 
 def _build_retrieval_model(module_name: str, config: GRABConfig):
